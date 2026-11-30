@@ -36,7 +36,8 @@ a_player = Analysis(
 pyz_player = PYZ(a_player.pure, a_player.zipped_data)
 
 exe_player = EXE(
-    pyz_player, a_player.scripts, a_player.binaries, a_player.datas, [],
+    pyz_player, a_player.scripts, [],
+    exclude_binaries=True,
     name="千羽播放器",
     debug=False,
     bootloader_ignore_signals=False,
