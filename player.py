@@ -37,6 +37,7 @@ from PySide6.QtWidgets import (QApplication, QComboBox, QFileDialog, QFrame,
 import lyric_display as L
 import qianyu_lyric as QL
 import qianyu_online as O
+import qianyu_smtc
 
 APP_TITLE = "千羽播放器 · 歌词"
 APP_DIR = (Path(sys.executable).resolve().parent if getattr(sys, "frozen", False)
@@ -91,6 +92,8 @@ QPushButton#Round {{
 }}
 QPushButton#Accent {{ background: {ACCENT}; color: #FFFFFF; border: none; }}
 QPushButton#Accent:hover {{ background: {ACCENT_HOVER}; }}
+QPushButton#Toggle:checked {{ background: {ACCENT}; color: #FFFFFF; border: 1px solid {ACCENT}; }}
+QPushButton#Toggle:checked:hover {{ background: {ACCENT_HOVER}; border-color: {ACCENT_HOVER}; }}
 QSlider::groove:horizontal {{ height: 4px; background: {BORDER}; border-radius: 2px; }}
 QSlider::sub-page:horizontal {{ background: {ACCENT}; border-radius: 2px; }}
 QSlider::handle:horizontal {{
@@ -196,6 +199,8 @@ class PlayerWindow(QMainWindow):
         state = self._load_player_state()
         self.music_root = Path(state.get("music_root") or (Path.home() / "Music"))
         self._saved_volume = float(state.get("volume", 0.85))
+        self.mc_config_dir = str(state.get("mc_config_dir") or "")
+        self.push_mc = bool(state.get("push_to_mc", True))
         self.play_mode = str(state.get("play_mode") or "order")
         if self.play_mode not in ("order", "shuffle", "single"):
             self.play_mode = "order"
@@ -226,6 +231,13 @@ class PlayerWindow(QMainWindow):
 
         self.fetcher = L.LyricFetcher()
         self.fetcher.loaded.connect(self._on_lyrics)
+
+        # 把播放状态写给 MC 的 qianyu-lyric 模组（配置里没填 mc_config_dir 时什么都不做）
+
+        # 同时发布成系统媒体会话，供 MuoniumPlayer 的「系统播放器镜像」读取
+        self.smtc = qianyu_smtc.SmtcPublisher(APP_DIR)
+        if self.push_mc:
+            self.smtc.start()
 
         self.lyric_win = L.LyricWindow(self.config)
         self.lyric_win.setWindowTitle("千羽 · 歌词")
@@ -262,6 +274,8 @@ class PlayerWindow(QMainWindow):
                 "last": str(self.tracks[self.current_index].path) if self.current_index >= 0 else "",
                 "play_mode": self.play_mode,
                 "sort_mode": self.sort_mode,
+                "mc_config_dir": self.mc_config_dir,
+                "push_to_mc": self.push_mc,
             }, ensure_ascii=False, indent=2), encoding="utf-8")
         except Exception:
             pass
@@ -296,6 +310,14 @@ class PlayerWindow(QMainWindow):
         pick_btn = QPushButton("选择音乐文件夹")
         pick_btn.clicked.connect(self._choose_folder)
         header.addWidget(pick_btn)
+        self.push_btn = QPushButton("推送歌词到 MC")
+        self.push_btn.setObjectName("Toggle")
+        self.push_btn.setCheckable(True)
+        self.push_btn.setChecked(self.push_mc)
+        self.push_btn.setToolTip("把当前歌曲与播放进度推送到系统媒体控件，"
+                                 "游戏里的 MuoniumPlayer 开「系统播放器镜像」后据此显示歌词")
+        self.push_btn.toggled.connect(self._toggle_push_mc)
+        header.addWidget(self.push_btn)
         outer.addLayout(header)
 
         search_row = QHBoxLayout()
@@ -549,8 +571,31 @@ class PlayerWindow(QMainWindow):
         self.raise_()
         self.activateWindow()
 
+    def _toggle_push_mc(self, on: bool) -> None:
+        """顶栏开关：把当前歌曲推送成系统媒体会话（游戏里的镜像模式据此显示歌词）。"""
+        self.push_mc = bool(on)
+        try:
+            if on:
+                self.smtc.start()
+                track = self.tracks[self.current_index] if self.current_index >= 0 else None
+                if track is not None:
+                    self.smtc.track_changed(track.song, track.artist)
+                    self.smtc.set_state(self.player.playbackState() == QMediaPlayer.PlayingState)
+                    self.smtc.set_timeline(self.player.position(), self.player.duration())
+                self._set_status("已开始推送歌词到 MC")
+            else:
+                self.smtc.stop()
+                self._set_status("已停止推送歌词到 MC")
+        except Exception as exc:
+            self._set_status(f"切换推送失败：{exc}")
+        self._save_player_state()
+
     def _quit_app(self) -> None:
         self._really_quit = True
+        try:
+            self.smtc.stop()
+        except Exception:
+            pass
         self.close()
         QApplication.quit()
 
@@ -628,6 +673,8 @@ class PlayerWindow(QMainWindow):
         self.now_title.setText(track.song)
         self.now_sub.setText(track.artist)
         self.setWindowTitle(f"{track.song} - {APP_TITLE}")
+        self.smtc.track_changed(track.song, track.artist)
+        self.smtc.set_state(True)
         self._load_lyrics_for(path, track)
         self._save_player_state()
 
@@ -702,15 +749,18 @@ class PlayerWindow(QMainWindow):
             self.seek.blockSignals(False)
             self.pos_label.setText(_fmt(pos))
         self.lyric_win.set_position(pos)
+        self.smtc.set_timeline(pos, self.player.duration())
 
     def _on_duration(self, dur: int) -> None:
         self.dur_label.setText(_fmt(dur))
+        self.smtc.set_timeline(self.player.position(), dur)
 
     def _on_state(self, state) -> None:
         playing = state == QMediaPlayer.PlayingState
         self.btn_play.setText("暂停" if playing else "播放")
         self.lyric_win.set_status("" if playing or self.player.source().isEmpty()
                                   else "已暂停")
+        self.smtc.set_state(playing)
 
     def _on_media_status(self, status) -> None:
         if status == QMediaPlayer.EndOfMedia:

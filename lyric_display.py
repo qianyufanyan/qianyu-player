@@ -446,6 +446,19 @@ def parse_lrc(text: str) -> Lyrics:
     return Lyrics(lines=lines)
 
 
+def to_lrc_text(ly: Lyrics, title: str = "", artist: str = "") -> str:
+    """把解析后的歌词还原成标准 LRC 文本，供外部程序（MC 模组）读取。"""
+    out: list[str] = []
+    if title:
+        out.append(f"[ti:{title}]")
+    if artist:
+        out.append(f"[ar:{artist}]")
+    for line in ly.lines:
+        ms = max(0, int(line.t))
+        out.append(f"[{ms // 60000:02d}:{ms // 1000 % 60:02d}.{ms % 1000:03d}]{line.text}")
+    return "\n".join(out) + "\n"
+
+
 def clean_lyrics(ly: Lyrics, song: str, artist: str) -> Lyrics:
     if not ly.lines:
         return ly

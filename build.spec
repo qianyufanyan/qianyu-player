@@ -28,6 +28,7 @@ a_player = Analysis(
     datas=[
         ("tools/smtc_bridge.ps1", "tools"),
         ("assets/qianyu.ico", "assets"),
+        ("SmtcPublisher.exe", "."),
     ],
     hiddenimports=["pypinyin", "requests", "PySide6.QtMultimedia"],
     **COMMON,
