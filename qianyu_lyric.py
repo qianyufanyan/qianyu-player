@@ -3,11 +3,15 @@
 千羽播放器 · 重新搜歌词
 
 自动匹配的歌词对不上时（翻唱、同名不同版本、纯音乐占了同名），
-在歌词窗口右键点「重新搜歌词」，手动挑一条，存成同名 .lrc 覆盖在歌曲旁边。
+在歌词窗口右键点「重新搜歌词」，换酷狗 / QQ音乐 / 网易云 搜一遍，
+挑一条存成同名 .lrc 覆盖在歌曲旁边。
 """
 
 from __future__ import annotations
 
+import json
+import urllib.parse
+import urllib.request
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QThread, QTimer, Signal
@@ -17,44 +21,158 @@ from PySide6.QtWidgets import (QComboBox, QDialog, QHBoxLayout, QLabel,
                                QVBoxLayout)
 
 import lyric_display as L
-from qianyu_online import (STYLE, SearchWorker, SourceDialog, SourceStore,
-                           fetch_lrc)
+from qianyu_online import (STYLE, SourceDialog, SourceStore, fetch_lrc, search)
+
+UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
 
 
-class LyricWorker(QThread):
-    """取某条搜索结果的歌词"""
+def _read(url: str, headers: dict | None = None, timeout: float = 12) -> str:
+    h = {"User-Agent": UA}
+    if headers:
+        h.update(headers)
+    req = urllib.request.Request(url, headers=h)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read().decode("utf-8", "replace")
 
-    ok = Signal(str)
+
+def _post(url: str, payload: dict, headers: dict | None = None, timeout: float = 12) -> str:
+    h = {"User-Agent": UA, "Content-Type": "application/json",
+         "Referer": "https://y.qq.com/"}
+    if headers:
+        h.update(headers)
+    body = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(url, data=body, headers=h, method="POST")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read().decode("utf-8", "replace")
+
+
+class NeteaseLyrics:
+    """复用「在线搜索」里配好的源（内置就是 GD Studio 的网易云）"""
+
+    label = "网易云"
+
+    def __init__(self, store: SourceStore) -> None:
+        self.store = store
+
+    def search(self, keyword: str) -> list[dict]:
+        return search(self.store.active_source(), keyword)
+
+    def fetch(self, item: dict) -> str:
+        return fetch_lrc(item)
+
+
+class KugouLyrics:
+    """酷狗自己的歌词库，lyric_display 里已经在用来做自动匹配"""
+
+    label = "酷狗"
+    _fetcher = None
+
+    def _f(self):
+        if KugouLyrics._fetcher is None:
+            KugouLyrics._fetcher = L.LyricFetcher()
+        return KugouLyrics._fetcher
+
+    def search(self, keyword: str) -> list[dict]:
+        cands = self._f()._kugou_lyric_search(keyword) or []
+        out = []
+        for c in cands:
+            dur = c.get("duration") or 0
+            try:
+                dur = int(dur)
+            except (TypeError, ValueError):
+                dur = 0
+            label = f"{dur // 60000}:{(dur // 1000) % 60:02d}" if dur else ""
+            out.append({
+                "title": c.get("song") or "",
+                "artist": c.get("singer") or "",
+                "album": label,
+                "_raw": c,
+            })
+        return out
+
+    def fetch(self, item: dict) -> str:
+        return self._f()._kugou_download(item["_raw"]) or ""
+
+
+class QQMusicLyrics:
+    label = "QQ音乐"
+
+    def search(self, keyword: str) -> list[dict]:
+        payload = {
+            "comm": {"ct": 19, "cv": 1859, "uin": "0"},
+            "req": {
+                "method": "DoSearchForQQMusicDesktop",
+                "module": "music.search.SearchCgiService",
+                "param": {"num_per_page": 20, "page_num": 1,
+                          "query": keyword, "search_type": 0},
+            },
+        }
+        data = json.loads(_post("https://u.y.qq.com/cgi-bin/musicu.fcg", payload))
+        body = ((data.get("req") or {}).get("data") or {}).get("body") or {}
+        songs = (body.get("song") or {}).get("list") or []
+        out = []
+        for s in songs:
+            singers = "/".join(x.get("name", "") for x in (s.get("singer") or []))
+            album = (s.get("album") or {}).get("name") or ""
+            mid = s.get("mid") or ""
+            if not mid:
+                continue
+            out.append({"title": s.get("title") or "", "artist": singers,
+                        "album": album, "_mid": mid})
+        return out
+
+    def fetch(self, item: dict) -> str:
+        mid = item["_mid"]
+        url = ("https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg"
+               f"?songmid={mid}&format=json&nobase64=1")
+        txt = _read(url, {"Referer": "https://y.qq.com/portal/player.html"})
+        start = txt.find("{")
+        if start < 0:
+            return ""
+        data = json.loads(txt[start:])
+        return data.get("lyric") or ""
+
+
+class TaskWorker(QThread):
+    """把一次同步调用丢到后台线程，结果通过信号回来"""
+
+    ok = Signal(object)
     fail = Signal(str)
 
-    def __init__(self, item: dict, parent=None) -> None:
+    def __init__(self, fn, parent=None) -> None:
         super().__init__(parent)
-        self.item = item
+        self.fn = fn
 
     def run(self) -> None:
         try:
-            self.ok.emit(fetch_lrc(self.item))
+            self.ok.emit(self.fn())
         except Exception as exc:
             self.fail.emit(f"{type(exc).__name__}: {exc}")
 
 
 class LyricSearchDialog(QDialog):
-    """当前这首歌的歌词对不上时，手动挑一条正确的"""
+    """当前这首歌的歌词对不上时，换源搜一遍，手动挑一条"""
 
     def __init__(self, store: SourceStore, song: str, artist: str, parent=None) -> None:
         super().__init__(parent)
         self.store = store
+        self.backends = {
+            "kugou": KugouLyrics(),
+            "qq": QQMusicLyrics(),
+            "netease": NeteaseLyrics(store),
+        }
         self.results: list[dict] = []
         self.chosen = ""
         self.chosen_title = ""
-        self.search_worker: SearchWorker | None = None
-        self.lyric_worker: LyricWorker | None = None
+        self.search_worker: TaskWorker | None = None
+        self.fetch_worker: TaskWorker | None = None
         self._pending = -1
+        self._full_text = ""
         self.setWindowTitle("重新搜歌词")
         self.setStyleSheet(STYLE)
-        self.resize(880, 580)
+        self.resize(900, 600)
         self._build(song, artist)
-        self._sync_sources()
         QTimer.singleShot(150, self._start_search)
 
     def _build(self, song: str, artist: str) -> None:
@@ -67,10 +185,14 @@ class LyricSearchDialog(QDialog):
         title.setObjectName("Title")
         top.addWidget(title)
         top.addStretch(1)
-        self.source_combo = QComboBox()
-        self.source_combo.setMinimumWidth(140)
-        top.addWidget(self.source_combo)
+        self.kind_combo = QComboBox()
+        for key, backend in self.backends.items():
+            self.kind_combo.addItem(backend.label, key)
+        self.kind_combo.setMinimumWidth(110)
+        self.kind_combo.currentIndexChanged.connect(lambda _i: self._start_search())
+        top.addWidget(self.kind_combo)
         cfg_btn = QPushButton("源设置")
+        cfg_btn.setToolTip("配置网易云那一栏用的接口地址")
         cfg_btn.clicked.connect(self._open_sources)
         top.addWidget(cfg_btn)
         outer.addLayout(top)
@@ -91,7 +213,7 @@ class LyricSearchDialog(QDialog):
         body = QHBoxLayout()
         body.setSpacing(12)
         self.list = QListWidget()
-        self.list.setMinimumWidth(320)
+        self.list.setMinimumWidth(340)
         self.list.currentRowChanged.connect(self._on_pick)
         body.addWidget(self.list, 3)
 
@@ -126,17 +248,13 @@ class LyricSearchDialog(QDialog):
         foot.addWidget(self.apply_btn)
         outer.addLayout(foot)
 
-    def _sync_sources(self) -> None:
-        self.source_combo.clear()
-        for src in self.store.sources:
-            self.source_combo.addItem(src.get("name", "未命名"), src.get("id"))
-        idx = self.source_combo.findData(self.store.data.get("active"))
-        self.source_combo.setCurrentIndex(max(0, idx))
+    def _backend(self):
+        return self.backends.get(self.kind_combo.currentData() or "kugou")
 
     def _open_sources(self) -> None:
         dlg = SourceDialog(self.store, self)
         dlg.exec()
-        self._sync_sources()
+        self.backends["netease"] = NeteaseLyrics(self.store)
 
     def _start_search(self) -> None:
         kw = self.keyword.text().strip()
@@ -144,18 +262,15 @@ class LyricSearchDialog(QDialog):
             return
         if self.search_worker and self.search_worker.isRunning():
             return
-        source = self.store.by_id(self.source_combo.currentData() or "")
-        if not source:
-            QMessageBox.warning(self, "没有源", "先到「源设置」里配一个源")
-            return
         self.list.clear()
         self.preview.clear()
         self.results = []
         self.apply_btn.setEnabled(False)
         self.search_btn.setEnabled(False)
         self.search_btn.setText("搜索中…")
-        self.status.setText("正在搜索…")
-        self.search_worker = SearchWorker(source, kw, self)
+        self.status.setText(f"正在{self._backend().label}搜「{kw}」…")
+        backend = self._backend()
+        self.search_worker = TaskWorker(lambda: backend.search(kw), self)
         self.search_worker.ok.connect(self._on_search_ok)
         self.search_worker.fail.connect(self._on_search_fail)
         self.search_worker.finished.connect(self._reset_search_btn)
@@ -165,17 +280,18 @@ class LyricSearchDialog(QDialog):
         self.search_btn.setEnabled(True)
         self.search_btn.setText("搜索")
 
-    def _on_search_ok(self, results: list) -> None:
-        self.results = results
-        for it in results:
+    def _on_search_ok(self, results) -> None:
+        self.results = results or []
+        for it in self.results:
             title = it.get("title") or "未知歌曲"
             artist = it.get("artist") or "未知歌手"
             album = it.get("album") or ""
             text = f"{title} — {artist}" + (f"    《{album}》" if album else "")
             self.list.addItem(QListWidgetItem(text))
         self.status.setText(
-            f"搜到 {len(results)} 条，选一条看预览" if results else "没搜到，换个关键词")
-        if results:
+            f"搜到 {len(self.results)} 条，选一条看预览" if self.results
+            else "没搜到。换个关键词或换个源；如果刚搜过几次，可能被限流了，等一会儿再试")
+        if self.results:
             self.list.setCurrentRow(0)
 
     def _on_search_fail(self, msg: str) -> None:
@@ -189,20 +305,23 @@ class LyricSearchDialog(QDialog):
         self.apply_btn.setEnabled(False)
         self.preview.setPlainText("正在取歌词…")
         self.status.setText("正在取歌词…")
-        self.lyric_worker = LyricWorker(self.results[row], self)
-        self.lyric_worker.ok.connect(lambda text, r=row: self._on_lyric_ready(r, text))
-        self.lyric_worker.fail.connect(self._on_lyric_fail)
-        self.lyric_worker.start()
+        backend = self._backend()
+        item = self.results[row]
+        self.fetch_worker = TaskWorker(lambda: backend.fetch(item), self)
+        self.fetch_worker.ok.connect(lambda text, r=row: self._on_lyric_ready(r, text))
+        self.fetch_worker.fail.connect(self._on_lyric_fail)
+        self.fetch_worker.start()
 
     def _on_lyric_ready(self, row: int, text: str) -> None:
         if row != self._pending:
             return
-        if not text or not text.strip():
+        text = text or ""
+        if not text.strip():
             self.preview.setPlainText("")
             self.status.setText("这条没有歌词，换一条试试")
             return
-        head = [ln for ln in text.splitlines() if ln.strip()][:40]
         self._full_text = text
+        head = [ln for ln in text.splitlines() if ln.strip()][:40]
         self.preview.setPlainText("\n".join(head))
         self.apply_btn.setEnabled(True)
         self.status.setText(f"共 {len(text.splitlines())} 行，对得上就点「用这份歌词」")
