@@ -35,6 +35,7 @@ from PySide6.QtWidgets import (QApplication, QComboBox, QFileDialog, QFrame,
                                QSystemTrayIcon)
 
 import lyric_display as L
+import qianyu_lyric as QL
 import qianyu_online as O
 
 APP_TITLE = "千羽播放器 · 歌词"
@@ -730,6 +731,23 @@ class PlayerWindow(QMainWindow):
             self.player.setPosition(int(dur * self.seek.value() / 1000))
 
     # ---------------- 歌词 ----------------
+    def _search_lyrics(self) -> None:
+        """歌词对不上时手动重新挑一份，存成同名 .lrc"""
+        track = self.tracks[self.current_index] if self.current_index >= 0 else None
+        if track is None:
+            self._set_status("先选一首歌再搜歌词")
+            return
+        dlg = QL.LyricSearchDialog(self.sources, track.song, track.artist, self)
+        if not dlg.exec() or not dlg.chosen:
+            return
+        try:
+            lrc = QL.save_lyric(track.path, dlg.chosen)
+        except Exception as exc:
+            self._set_status(f"写歌词文件失败：{exc}")
+            return
+        self._load_lyrics_for(track.path, track)
+        self._set_status(f"歌词已更新为：{dlg.chosen_title}（{lrc.name}）")
+
     def _load_lyrics_for(self, path: Path, track: Track) -> None:
         lrc = path.with_suffix(".lrc")
         if lrc.exists():
@@ -784,6 +802,7 @@ class PlayerWindow(QMainWindow):
     def _show_lyric_menu(self, pos) -> None:
         menu = QMenu(self)
         menu.addAction("歌词设置…", self._open_settings)
+        menu.addAction("重新搜歌词…", self._search_lyrics)
         menu.addAction("全屏 / 窗口  Ctrl+Alt+F" if False else "全屏歌词", self.lyric_win.toggle_fullscreen)
         menu.addSeparator()
         menu.addAction("放大字号", lambda: self._adjust_lyric_font(+4))
